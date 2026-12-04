@@ -34,7 +34,14 @@ dsh plugin --profile web add github:Morpho0610/dsh-session-clean#<commit-sha>
 
 会话目录（日志 + 锁文件）、投影缓存条目，以及 `storages/workspace.json` 索引里对它的引用（`sessionIds` / `archivedSessionIds` / `pinnedSessionIds`）；不动附件、工作区文件、其他会话。
 
-索引清理是必需的：面板列表读的是 `workspace.json`，只删目录会留下点开就报错的幽灵行。写入是原子的（临时文件 + rename），索引缺失或格式异常时跳过，不影响已完成的数据删除。
+索引清理是必需的：面板列表读的是 `workspace.json`，只删目录会留下点开就报错的幽灵行。
+
+删索引要分两步，顺序不能反：
+
+1. **先动实时注册表**（`workspaceRegistry.detachSession / unpinSession / unarchiveSession`）。运行中的 Host 把索引存在内存里、并会择机回写文件；只改文件的话，下一次回写就把 id 从内存原样恢复，幽灵行复活。走注册表 API 才会改到权威状态并持久化。
+2. **再落盘兜底**（原子写：临时文件 + rename），覆盖 Host 没在运行的情况。
+
+两步都是尽力而为，索引异常不影响已完成的数据删除。
 
 ## 巡检残留
 

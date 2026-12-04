@@ -14,10 +14,10 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readFile, readdir, rm, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { pruneWorkspaceIndex } from './lib/workspace-index.mjs'
+import { pruneLiveRegistry, pruneWorkspaceIndex } from './lib/workspace-index.mjs'
 
 const name = 'tool-session-clean'
-const inject = ['tools', 'sessions', 'sessionPersistence', 'connection']
+const inject = ['tools', 'sessions', 'sessionPersistence', 'connection', 'workspaceRegistry']
 
 /** Web-panel RPC endpoint and its authenticated carrier path. */
 const RPC_ENDPOINT = 'dsh-session-clean/delete'
@@ -220,9 +220,12 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
     if (home !== undefined) {
       await rm(join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`), { force: true })
       // The panel list reads the workspace index, so deleting only the artifacts would leave a
-      // row that no longer resolves. Pruning is best effort: a locked or malformed index must not
-      // roll back a deletion that already removed the data.
-      pruned = await pruneWorkspaceIndex(home, id).catch(() => [])
+      // row that no longer resolves. The live registry is authoritative and rewrites the file
+      // from memory, so prune it first; the on-disk prune then covers a Host that is not running.
+      // Both are best effort: an index failure must not roll back a deletion that already removed
+      // the data.
+      pruned = await pruneLiveRegistry(ctx, id).catch(() => [])
+      pruned.push(...await pruneWorkspaceIndex(home, id).catch(() => []))
     }
   }
   return {
