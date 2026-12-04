@@ -11,10 +11,20 @@
 
 ## 安装
 
-目录在本机 `/opt/dsh-plugins/dsh-session-clean`（DSH 级插件放 `/opt`，不进 workspace）。
+```bash
+# 从 GitHub 装进某个 profile（profile 名按需替换，Web 一般是 web）
+dsh plugin --profile web add github:Morpho0610/dsh-session-clean
+```
 
-首次安装：**Plugins → Add plugin** 选择该目录，或 `plugin_manager` 的 `install_bundle` 指向该目录。
-安装后浏览器端模块需要刷新页面才会加载。
+建议锁定提交，避免上游后续推送改变实际运行的代码：
+
+```bash
+dsh plugin --profile web add github:Morpho0610/dsh-session-clean#<commit-sha>
+```
+
+也可以放成本地目录：把仓库放到 `/opt/dsh-plugins/dsh-session-clean`（DSH 级插件放 `/opt`，不进 workspace），再在 **Plugins → Add plugin** 选这个目录，或由 agent 调用 `plugin_manager` 的 `install_bundle` 指向该绝对路径。
+
+装完需要**刷新页面**，浏览器端模块才会加载；Host 侧工具 `session_clean` 立即可用。插件没有运行时依赖（不打包 playwright 之类），link 安装也不用 `npm install`。
 
 ## 删除范围
 

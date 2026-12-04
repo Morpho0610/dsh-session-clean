@@ -21,6 +21,23 @@
     "icon.svg",
     "README.md"
   ],
+  "license": "MIT",
+  "author": "Morpho0610",
+  "homepage": "https://github.com/Morpho0610/dsh-session-clean#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Morpho0610/dsh-session-clean.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Morpho0610/dsh-session-clean/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "session",
+    "cleanup"
+  ],
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"
   },
