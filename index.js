@@ -356,8 +356,8 @@ function apply(ctx, _config) {
     parameters: {
       action: {
         type: 'string',
-        description: 'list 列出会话；delete 删除 ids 中的会话。',
-        enum: ['list', 'delete'],
+        description: 'list 列出会话；delete 删除 ids 中的会话；repair 清理索引里指向已不存在会话的残留条目。',
+        enum: ['list', 'delete', 'repair'],
       },
       ids: {
         type: 'array',
@@ -374,7 +374,7 @@ function apply(ctx, _config) {
       },
       dryRun: {
         type: 'boolean',
-        description: 'delete 时只演练并报告将释放的空间，不真正删除。',
+        description: 'delete 时只演练并报告将释放的空间；repair 时只报告不清理。',
       },
     },
     output: {
@@ -429,10 +429,30 @@ function apply(ctx, _config) {
             },
           },
           freedBytes: { type: 'integer', required: true, description: '本次释放（或演练释放）的总字节数。' },
+          repaired: {
+            type: 'array',
+            description: 'repair 处理的残留索引条目。',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true, description: '残留的会话 id。' },
+                pruned: { type: 'array', required: true, items: { type: 'string' }, description: '已清理的位置。' },
+              },
+            },
+          },
           dryRun: { type: 'boolean', required: true, description: 'true 表示本次只演练、没有真正删除。' },
         },
       },
       render: (_args, value) => {
+        if (value.action === 'repair') {
+          const rows = value.repaired ?? []
+          if (rows.length === 0) return [{ type: 'text', text: '索引与存储一致，没有残留条目。' }]
+          const head = value.dryRun
+            ? `发现 ${rows.length} 条残留索引（演练，未清理）：`
+            : `已清理 ${rows.length} 条残留索引：`
+          return [{ type: 'text', text: `${head}\n${rows.map(row => `- ${row.id}${row.pruned.length === 0 ? '' : ` → ${row.pruned.join('、')}`}`).join('\n')}` }]
+        }
         if (value.action === 'list') {
           if (value.sessions.length === 0) return [{ type: 'text', text: '没有匹配的会话。' }]
           const lines = value.sessions.map((entry) => {
@@ -462,8 +482,41 @@ function apply(ctx, _config) {
       rawInput: {},
     }),
     async execute(args, exec) {
-      const action = args.action === 'delete' ? 'delete' : 'list'
+      const action = args.action === 'delete' || args.action === 'repair' ? args.action : 'list'
       const snapshots = await ctx.sessionPersistence.list({ signal: exec.signal })
+
+      if (action === 'repair') {
+        // A Host rewrites the index from memory, so a stale id can only be dropped through the
+        // live registry; the on-disk prune covers a Host that is not running.
+        const known = new Set(snapshots.map(snapshot => snapshot.header.id))
+        const registry = ctx.workspaceRegistry
+        const candidates = new Set([
+          ...(registry?.list?.() ?? []).flatMap(workspace => workspace.sessionIds ?? []),
+          ...(registry?.pinnedSessionIds ?? []),
+          ...(registry?.archivedSessionIds ?? []),
+        ])
+        const stale = [...candidates].filter(id => !known.has(id)).sort()
+        // Derive the home from any live snapshot; a store with no sessions left falls back to
+        // DSH_HOME so the on-disk prune still runs.
+        const home = snapshots.map(homeOfLocation).find(entry => entry !== undefined)
+          ?? process.env.DSH_HOME
+        const repaired = []
+        for (const id of stale) {
+          if (args.dryRun === true) { repaired.push({ id, pruned: [] }); continue }
+          const pruned = await pruneLiveRegistry(ctx, id).catch(() => [])
+          if (home !== undefined) pruned.push(...await pruneWorkspaceIndex(home, id).catch(() => []))
+          repaired.push({ id, pruned })
+        }
+        return {
+          action: 'repair',
+          sessions: [],
+          deleted: [],
+          skipped: [],
+          freedBytes: 0,
+          dryRun: args.dryRun === true,
+          repaired,
+        }
+      }
 
       if (action === 'list') {
         const rawLimit = Number(args.limit)

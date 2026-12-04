@@ -5,7 +5,7 @@
 ## 功能
 
 - **面板**：会话行「⋯」菜单新增「删除会话」，样式与相邻菜单项一致；确认框显示标题与不可恢复提示。
-- **工具**：`session_clean`，`action: list` 列会话，`action: delete` 按 id 删除，`dryRun` 演练。
+- **工具**：`session_clean`，`action: list` 列会话，`action: delete` 按 id 删除，`action: repair` 清理索引里指向已不存在会话的残留条目，三者都支持 `dryRun` 演练。
 
 两条入口共用 Host 端同一个删除实现与同一组安全规则。
 
@@ -42,6 +42,17 @@ dsh plugin --profile web add github:Morpho0610/dsh-session-clean#<commit-sha>
 2. **再落盘兜底**（原子写：临时文件 + rename），覆盖 Host 没在运行的情况。
 
 两步都是尽力而为，索引异常不影响已完成的数据删除。
+
+## 修复历史残留
+
+`action: repair` 从实时注册表里找出指向已不存在会话的 id（幽灵条目），逐个经注册表摘除并落盘：
+
+```
+session_clean(action="repair", dryRun=true)   # 先看有哪些
+session_clean(action="repair")                # 再清
+```
+
+它跑在 Host 进程内，所以能改到内存中的权威状态——在面板删过的会话如果又被宿主回写回来，用这个清最稳。
 
 ## 巡检残留
 
