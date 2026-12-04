@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session cleanup",
+    "description": "Delete a session from the sidebar session menu: choose “Delete session”, confirm, and the stored session plus its projection cache are removed for good. Pasting a session id in the conversation works too.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话清理",
+    "description": "在左侧会话列表的「⋯」菜单里删除会话：确认后永久清掉会话目录与投影缓存；也可以在对话里粘贴 session id 让 agent 删除。",
+    "detail": "docs/DETAIL.md"
+  }
+}
