@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-clean",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Session cleanup: delete a session from the sidebar or by pasted id; also prunes the workspace index so no ghost row is left behind",
@@ -21,6 +21,9 @@
     "icon.svg",
     "README.md"
   ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
   "license": "MIT",
   "author": "Morpho0610",
   "homepage": "https://github.com/Morpho0610/dsh-session-clean#readme",

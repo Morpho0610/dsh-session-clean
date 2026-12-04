@@ -26,6 +26,10 @@ dsh plugin --profile web add github:Morpho0610/dsh-session-clean#<commit-sha>
 
 装完需要**刷新页面**，浏览器端模块才会加载；Host 侧工具 `session_clean` 立即可用。插件没有运行时依赖（不打包 playwright 之类），link 安装也不用 `npm install`。
 
+
+## 兼容性
+
+需要 DeepSeek Harness ≥ **0.2.2-rc.5**。已在 `package.json` 的 `engines.dsh` 声明，装到别的机器上时由 `plugin_manager` 自动校验，版本不满足会直接拦下，不必人工核对版本。
 ## 删除范围
 
 会话目录（日志 + 锁文件）、投影缓存条目，以及 `storages/workspace.json` 索引里对它的引用（`sessionIds` / `archivedSessionIds` / `pinnedSessionIds`）；不动附件、工作区文件、其他会话。
