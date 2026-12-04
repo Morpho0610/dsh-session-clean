@@ -75,7 +75,7 @@ node /opt/dsh-plugins/dsh-session-clean/scripts/audit.mjs --fix    # 顺带清�
 | 文件 | 作用 |
 | --- | --- |
 | `index.js` | Host：工具 `session_clean`、`/api/dsh-session-clean/delete` RPC、删除实现 |
-| `lib/workspace-index.mjs` | 工作区索引的读取与按 id 摘除（删除路径与巡检共用） |
+| `lib/workspace-index.mjs` | 索引摘除：实时注册表（`workspaceRegistry`）与落盘兜底，删除路径与巡检共用 |
 | `scripts/audit.mjs` | 三方一致性巡检脚本，支持 `--fix` |
 | `client.js` | 浏览器：行菜单项、`shell.overlay` 确认框 |
 | `locale/` | 插件管理页文案（中/英） |
