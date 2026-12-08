@@ -16,8 +16,17 @@ import { readFile, readdir, rm, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { pruneLiveRegistry, pruneWorkspaceIndex } from './lib/workspace-index.mjs'
 
+/** Reported at load so a running Host can say which code it actually has. */
+const REVISION = '1.2.6'
+
 const name = 'tool-session-clean'
 const inject = ['tools', 'sessions', 'agents', 'sessionPersistence', 'connection', 'workspaceRegistry']
+
+/** Delay before the boot-time index sweep, so the Workspace registry has bootstrapped. */
+const STARTUP_SWEEP_DELAY_MS = 5_000
+
+/** Grace period for the cache's detach flush before the record is deleted for the second time. */
+const CACHE_SETTLE_MS = 50
 
 /** Web-panel RPC endpoint and its authenticated carrier path. */
 const RPC_ENDPOINT = 'dsh-session-clean/delete'
@@ -205,6 +214,80 @@ async function stopLiveSession(ctx, id, session, { signal }) {
 }
 
 /**
+ * Take one live entry out of a runtime store the way the official teardown does.
+ *
+ * `SessionStore` and `AgentRegistry` both expose `detachEntered(entry)` — the same method their own
+ * shutdown path calls — which removes the entry and emits the paired `session/disposed` /
+ * `agent/disposed` edge. That edge is what makes the Session controller broadcast
+ * `api-session/removed` (the row disappears without a page reload) and what lets persistence flush
+ * and close its write handle before the files go away.
+ *
+ * The detach capability itself belongs to the creating fiber, so no public API can drop an entry
+ * this plugin did not create; these two fields are the runtime internals (`store`, `detachEntered`)
+ * the official code path uses, feature-detected because they are not part of the service contract.
+ * @param ctx - plugin context, for the fallback warning.
+ * @param service - session store or agent registry.
+ * @param id - storage session id.
+ * @returns whether the store emitted a `disposed` edge (the caller needs it to avoid a duplicate).
+ */
+function detachLiveEntry(ctx, service, id) {
+  const store = service?.store
+  if (!(store instanceof Map)) return false
+  const entry = store.get(id)
+  if (entry === undefined) return false
+  if (typeof service.detachEntered === 'function') {
+    try {
+      service.detachEntered(entry)
+    } catch (error) {
+      ctx.logger?.warn?.(`session-clean: detachEntered failed for "${id}": ${String(error)}`)
+    }
+    if (!store.has(id)) return true
+  }
+  // Cross-version fallback: at least stop the entry from being listed again. The caller relays the
+  // removal itself when this path runs, because nothing emitted it.
+  store.delete(id)
+  return false
+}
+
+/**
+ * Drop one Session's projection-cache record, in memory and on disk.
+ *
+ * The cache flushes a detached Session on its `session/disposed` edge, which is the very edge the
+ * delete path relies on, so a plain file removal races that write and the entry comes back. Going
+ * through the service's own KV table deletes the record it keeps in memory too; a small delay lets
+ * the detach flush land first, and the second call covers a write that slipped in.
+ * @param ctx - plugin context carrying the projection cache service.
+ * @param id - storage session id.
+ * @param home - DSH home directory; the file fallback is skipped when unknown.
+ * @returns when the record is gone from both faces.
+ */
+async function dropProjectionCache(ctx, id, home) {
+  const cachePath = home === undefined ? undefined : join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+  const forget = async () => {
+    // Optional service: the cache is derived data, so a deployment without it (or a refusal) must
+    // never fail a deletion that already removed the log.
+    let table
+    try {
+      table = ctx.get?.('sessionProjectionCache')?.table
+    } catch (error) {
+      ctx.logger?.warn?.(`session-clean: projection cache unavailable for "${id}": ${String(error)}`)
+    }
+    if (table !== undefined && typeof table.delete === 'function') {
+      try {
+        await table.delete(id)
+      } catch (error) {
+        ctx.logger?.warn?.(`session-clean: projection cache delete failed for "${id}": ${String(error)}`)
+      }
+    }
+    if (cachePath !== undefined) await rm(cachePath, { force: true }).catch(() => undefined)
+  }
+  await forget()
+  // The detach flush is `void`-ed by the cache, so it can land just after the first delete.
+  await new Promise(resolve => setTimeout(resolve, CACHE_SETTLE_MS))
+  await forget()
+}
+
+/**
  * One session row for `list`, built from the storage snapshot and its projection cache.
  * @param ctx - registrant context, used for liveness.
  * @param home - harness home directory; absent when the artifact layout is unknown, which skips the cache.
@@ -231,10 +314,13 @@ async function describe(ctx, home, snapshot) {
  * Delete one stored session after every safety check.
  * Shared by the agent tool and the Web panel action, so both paths refuse the same cases with the
  * same wording.
+ * A Session this Host still holds is detached from the runtime first, so the row leaves the panel
+ * with the store's own `session/disposed` edge and never comes back as an Ungrouped leftover.
  * @param ctx - registrant context carrying the session services.
  * @param snapshot - storage snapshot of the session to remove.
  * @param options - the caller's session id, cancellation, and dry-run switch.
- * @returns the deleted identity and its freed bytes, or the reason it was left alone.
+ * @returns the deleted identity, its freed bytes, and whether the Host still held it, or the
+ *   reason it was left alone.
  */
 async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
   const id = snapshot.header.id
@@ -279,11 +365,22 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
   const cache = home === undefined ? undefined : await readCache(home, id)
   const titleValue = rowValue(cache, 'title')
   let pruned = []
+  let disposed = false
 
   if (!dryRun) {
+    // Take the Session out of the runtime before its files go: `session.list` unions persisted
+    // rows with attached Sessions, so a live entry keeps the row alive after the files are gone
+    // and, with its Workspace membership pruned, resurfaces under Ungrouped until the Host
+    // restarts. Detaching emits `session/disposed`, which is what makes the Session controller
+    // broadcast `api-session/removed` and lets persistence close the write handle.
+    // The Session detaches before its Agent: `agent/disposed` republishes `api-session/added`
+    // while `ctx.sessions` still holds the id.
+    disposed = detachLiveEntry(ctx, ctx.sessions, id)
+    detachLiveEntry(ctx, ctx.agents, id)
+
     await rm(sessionDir, { recursive: true, force: true })
+    await dropProjectionCache(ctx, id, home)
     if (home !== undefined) {
-      await rm(join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`), { force: true })
       // The panel list reads the workspace index, so deleting only the artifacts would leave a
       // row that no longer resolves. The live registry is authoritative and rewrites the file
       // from memory, so prune it first; the on-disk prune then covers a Host that is not running.
@@ -292,6 +389,9 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
       pruned = await pruneLiveRegistry(ctx, id).catch(() => [])
       pruned.push(...await pruneWorkspaceIndex(home, id).catch(() => []))
     }
+    // Relay the removal only when the store did not already (fallback path, or a cold Session).
+    // Emitting twice records two removals on the client.
+    if (!disposed) ctx.emit('api-session/removed', id)
   }
   return {
     ok: true,
@@ -299,6 +399,7 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
     title: typeof titleValue === 'string' ? titleValue : '',
     freedBytes: freed,
     pruned,
+    disposed,
   }
 }
 
@@ -344,7 +445,70 @@ async function deleteRequest(ctx, message) {
   if (!outcome.ok) {
     return { ok: false, error: { code: 'dsh-session-clean/refused', message: outcome.reason } }
   }
-  return { ok: true, value: { id: outcome.id, title: outcome.title, freedBytes: outcome.freedBytes } }
+  return {
+    ok: true,
+    value: {
+      id: outcome.id,
+      title: outcome.title,
+      freedBytes: outcome.freedBytes,
+      // Whether the runtime entry was detached: the panel uses it only for diagnostics.
+      disposed: outcome.disposed === true,
+    },
+  }
+}
+
+/**
+ * Clear what a deletion can leave behind in the runtime and the index.
+ *
+ * Two leftovers matter, and a Host restart used to be the only cure:
+ *  - a Session whose storage is gone but whose runtime entry is still attached (an older delete
+ *    path kept it, so the row stayed in `session.list` and, without a Workspace, resurfaced under
+ *    Ungrouped). The entry is detached here, exactly as the delete path does;
+ *  - an index or projection-cache record pointing at a Session neither storage nor the runtime
+ *    holds. Projection-cache records are bound to one log identity, so those can never be read.
+ * Running this at startup (and on every plugin reload) keeps the index free of tombstones instead
+ * of waiting for a manual `repair`.
+ * @param ctx - plugin context carrying the session and workspace services.
+ * @returns the ids pruned from the index and from the projection cache.
+ */
+async function sweepStaleIndex(ctx) {
+  const registry = ctx.workspaceRegistry
+  if (registry === undefined) return { index: [], caches: [] }
+  const snapshots = await ctx.sessionPersistence.list()
+  const stored = new Set(snapshots.map(snapshot => snapshot.header.id))
+  let live = new Set((ctx.sessions?.list?.() ?? []).map(session => session.id))
+  const candidates = new Set([
+    ...(registry.list?.() ?? []).flatMap(workspace => workspace.sessionIds ?? []),
+    ...(registry.pinnedSessionIds ?? []),
+    ...(registry.archivedSessionIds ?? []),
+  ])
+  const home = snapshots.map(homeOfLocation).find(entry => entry !== undefined)
+    ?? process.env.DSH_HOME
+  const unkept = [...candidates].filter(id => !stored.has(id)).sort()
+  const pruned = []
+  for (const id of unkept) {
+    // A resident entry is what keeps the row alive after its files are gone; drop it first so the
+    // panel loses the row now, then prune the bookkeeping that would bring it back.
+    if (live.has(id)) {
+      detachLiveEntry(ctx, ctx.sessions, id)
+      detachLiveEntry(ctx, ctx.agents, id)
+    }
+    const locations = await pruneLiveRegistry(ctx, id).catch(() => [])
+    if (home !== undefined) locations.push(...await pruneWorkspaceIndex(home, id).catch(() => []))
+    pruned.push({ id, locations })
+  }
+  // Detaching the resident leftovers changed the live set; the cache pass must see them as gone.
+  live = new Set((ctx.sessions?.list?.() ?? []).map(session => session.id))
+  const caches = []
+  const table = ctx.get?.('sessionProjectionCache')?.table
+  if (table !== undefined && typeof table.keys === 'function') {
+    for (const key of [...table.keys()]) {
+      if (stored.has(key) || live.has(key)) continue
+      await dropProjectionCache(ctx, key, home)
+      caches.push(key)
+    }
+  }
+  return { index: pruned, caches }
 }
 
 /**
@@ -354,6 +518,8 @@ async function deleteRequest(ctx, message) {
  * @returns when the tool is registered.
  */
 function apply(ctx, _config) {
+  ctx.logger?.info?.(`session-clean: loaded revision ${REVISION}`)
+
   /* ---- Web panel RPC over the authenticated /api carrier ---- */
 
   const fetchRegistry = ctx.connection?.fetch
@@ -399,6 +565,18 @@ function apply(ctx, _config) {
   }
 
 
+  // Startup hygiene: an interrupted or older deletion can leave a resident entry whose files are
+  // gone, plus index and cache records that point at nothing. Sweep them shortly after the
+  // Workspace registry finished bootstrapping instead of waiting for a manual `repair`.
+  ctx.effect(() => {
+    const timer = setTimeout(() => {
+      void sweepStaleIndex(ctx).catch((error) => {
+        ctx.logger?.warn?.(`session-clean: startup index sweep failed: ${String(error)}`)
+      })
+    }, STARTUP_SWEEP_DELAY_MS)
+    return () => { clearTimeout(timer) }
+  }, 'session-clean: startup index sweep')
+
   /**
    * Resolve one user reference against every stored session.
    * @param reference - raw pasted value.
@@ -417,7 +595,7 @@ function apply(ctx, _config) {
 
   ctx.tools.register(defineTool({
     name: 'session_clean',
-    description: '列出或删除本机 DSH 会话。delete 按 session id 精确删除该会话的存储目录、投影缓存与工作区索引引用（永久删除、不可恢复）；本进程仍活跃的会话会先停止其运行中的回合再删除，正在执行的会话与被其他进程占用的会话会被拒绝。',
+    description: '列出或删除本机 DSH 会话。delete 按 session id 精确删除该会话的存储目录、投影缓存与工作区索引引用（永久删除、不可恢复）；本进程仍活跃的会话会先停止其运行中的回合再删除，删完把它的行从面板移除（宿主仍持有的会话会停进归档集，默认视图不显示，Host 重启后自然消失）；正在执行的会话与被其他进程占用的会话会被拒绝。',
     parameters: {
       action: {
         type: 'string',
@@ -553,7 +731,12 @@ function apply(ctx, _config) {
       if (action === 'repair') {
         // A Host rewrites the index from memory, so a stale id can only be dropped through the
         // live registry; the on-disk prune covers a Host that is not running.
-        const known = new Set(snapshots.map(snapshot => snapshot.header.id))
+        // A Session this Host still holds has no files left but is not stale: the Host keeps
+        // listing it until it restarts, so repair leaves its parked entry alone.
+        const known = new Set([
+          ...snapshots.map(snapshot => snapshot.header.id),
+          ...(ctx.sessions?.list?.() ?? []).map(session => session.id),
+        ])
         const registry = ctx.workspaceRegistry
         const candidates = new Set([
           ...(registry?.list?.() ?? []).flatMap(workspace => workspace.sessionIds ?? []),

@@ -142,6 +142,25 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Fall back to the empty "no session" state when the deleted Session is the one on screen.
+     *
+     * The Host's `api-session/removed` drops the sidebar row, but the conversation pane keeps the
+     * selected Session until navigation clears it. `clearMain()` is the app's own cleanup path (the
+     * one "archive current session" uses), so the deleted conversation does not stay on screen.
+     * @param ctx - client context.
+     * @param sessionId - deleted Session identity.
+     */
+    function leaveDeletedSession(ctx, sessionId) {
+      try {
+        const uiWorkspace = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined
+        if (uiWorkspace === undefined || uiWorkspace.mainReference?.sessionId !== sessionId) return
+        uiWorkspace.clearMain?.()
+      } catch (error) {
+        console.warn('[session-clean] clearing the deleted Session view failed:', error)
+      }
+    }
+
+    /**
      * Confirmation dialog for one pending request; settles the store when it closes.
      * @param props - client context, request store, and locale text.
      * @returns the overlay, or null while nothing is pending.
@@ -188,6 +207,7 @@ window.__ModuleLoader__.load({
         setError(null)
         requestDelete(ctx, request.sessionId).then(async () => {
           store.close()
+          leaveDeletedSession(ctx, request.sessionId)
           try {
             await ctx.sessions.refresh()
           } catch (cause) {
