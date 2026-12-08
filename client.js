@@ -244,6 +244,8 @@ window.__ModuleLoader__.load({
             id: 'delete',
             label: t('menuDelete'),
             icon: { key: ICON_KEY },
+            // Destructive action: the host renders the row in its error tone.
+            danger: true,
             // Footer group: the menu keeps this beside the archive row instead of among the
             // ordinary actions above the divider.
             afterContent: true,
