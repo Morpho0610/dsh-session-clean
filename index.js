@@ -6,9 +6,9 @@
  * copy from the UI (full `session-<uuid>`, bare uuid, or a session URL), so the tool normalizes
  * first and reports what it matched.
  *
- * Every deletion is guarded: the executing session itself is refused, a session the running
- * process still holds is refused, and a session another process owns is detected by probing the
- * storage write lock instead of guessing from file mtimes.
+ * Every deletion is guarded: the executing session itself is refused, a session this process
+ * still holds is stopped and then removed, and a session another process owns is detected by
+ * probing the storage write lock instead of guessing from file mtimes.
  * @module @local/dsh-session-clean
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path'
 import { pruneLiveRegistry, pruneWorkspaceIndex } from './lib/workspace-index.mjs'
 
 const name = 'tool-session-clean'
-const inject = ['tools', 'sessions', 'sessionPersistence', 'connection', 'workspaceRegistry']
+const inject = ['tools', 'sessions', 'agents', 'sessionPersistence', 'connection', 'workspaceRegistry']
 
 /** Web-panel RPC endpoint and its authenticated carrier path. */
 const RPC_ENDPOINT = 'dsh-session-clean/delete'
@@ -146,6 +146,64 @@ function isoTime(value) {
   return new Date(value).toISOString()
 }
 
+/** Longest wait for a stopped session's running turn to reach quiescence. */
+const STOP_TIMEOUT_MS = 10_000
+
+/**
+ * Wait for `promise` to settle, giving up after `ms`.
+ * @param promise - promise whose outcome is irrelevant, only its settlement.
+ * @param ms - timeout in milliseconds.
+ * @returns whether it settled in time; a rejection counts as settled.
+ */
+async function settledWithin(promise, ms) {
+  let timer
+  const deadline = new Promise((resolve) => { timer = setTimeout(() => { resolve(false) }, ms) })
+  try {
+    return await Promise.race([promise.then(() => true, () => true), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Stop one session this process still holds so its files can be removed.
+ *
+ * A Session stays attached to the Host for the rest of the process lifetime even after its page
+ * is closed, so refusing an attached session left rows that could never be deleted without a
+ * restart. Deletion therefore stops the session instead: a running turn is cancelled the way the
+ * user's own stop button cancels it, then the log goes through its durability barrier. The store
+ * entry itself can only be dropped by its owner, but the log writer opens the file per append, so
+ * no descriptor keeps the removed file alive.
+ * @param ctx - plugin context carrying the session and agent services.
+ * @param id - storage session id.
+ * @param session - the live session object taken from the store.
+ * @param options - caller's cancellation signal.
+ * @returns `{ ok: true }`, or the reason the session could not be stopped.
+ */
+async function stopLiveSession(ctx, id, session, { signal }) {
+  signal?.throwIfAborted()
+  const agent = ctx.agents?.get(id)
+  if (agent !== undefined && agent.status === 'running') {
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+    let idle = false
+    try {
+      idle = await settledWithin(agent.whenIdle(), STOP_TIMEOUT_MS)
+    } catch {
+      idle = false
+    }
+    if (!idle) {
+      return { ok: false, reason: `会话仍在运行，${STOP_TIMEOUT_MS / 1000} 秒内没有停下来，请稍后重试` }
+    }
+  }
+  // Durability barrier: every buffered event reaches the log before its files disappear.
+  try {
+    await ctx.sessions.flush(session)
+  } catch {
+    // A session that detached between the lookup and the barrier has nothing left to drain.
+  }
+  return { ok: true }
+}
+
 /**
  * One session row for `list`, built from the storage snapshot and its projection cache.
  * @param ctx - registrant context, used for liveness.
@@ -183,8 +241,12 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
   if (currentId !== undefined && id === currentId) {
     return { ok: false, id, reason: '这是正在执行的会话，不能删除自己' }
   }
-  if (ctx.sessions.get(id) !== undefined) {
-    return { ok: false, id, reason: '会话仍在本进程活跃（可能有页面开着或在运行），请先关闭对应页面再删' }
+  // Attached sessions are stopped first, then their files are removed. A dry run touches
+  // nothing, so it only reports what a real run would do.
+  const live = ctx.sessions.get(id)
+  if (live !== undefined && !dryRun) {
+    const stopped = await stopLiveSession(ctx, id, live, { signal })
+    if (!stopped.ok) return { ok: false, id, reason: stopped.reason }
   }
   const artifactPath = snapshot.location?.path
   if (artifactPath === undefined) {
@@ -197,17 +259,20 @@ async function deleteOne(ctx, snapshot, { currentId, signal, dryRun }) {
   }
 
   // Probing write ownership proves the session is neither written by this process nor held by
-  // another one; closing the probe handle immediately releases the claim.
-  let probed
-  try {
-    probed = await ctx.sessionPersistence.open(id, 'write', { signal })
-  } catch (error) {
-    if (error?.name === 'SessionAlreadyOwnedError') {
-      return { ok: false, id, reason: '会话正被其他进程写入（可能正在运行），请先结束它' }
+  // another one; closing the probe handle immediately releases the claim. A session live in this
+  // process already gave up its work above, so only the cross-process case is probed.
+  if (live === undefined) {
+    let probed
+    try {
+      probed = await ctx.sessionPersistence.open(id, 'write', { signal })
+    } catch (error) {
+      if (error?.name === 'SessionAlreadyOwnedError') {
+        return { ok: false, id, reason: '会话正被其他进程写入（可能正在运行），请先结束它' }
+      }
+      return { ok: false, id, reason: `无法确认会话状态，已放弃删除：${error?.message ?? String(error)}` }
     }
-    return { ok: false, id, reason: `无法确认会话状态，已放弃删除：${error?.message ?? String(error)}` }
+    await probed.close()
   }
-  await probed.close()
 
   const home = homeOf(artifactPath)
   const freed = await sizeOf(sessionDir)
@@ -352,7 +417,7 @@ function apply(ctx, _config) {
 
   ctx.tools.register(defineTool({
     name: 'session_clean',
-    description: '列出或删除本机 DSH 会话。delete 按 session id 精确删除该会话的存储目录、投影缓存与工作区索引引用（永久删除、不可恢复）；正在执行的会话、活跃会话和被其他进程占用的会话会被拒绝。',
+    description: '列出或删除本机 DSH 会话。delete 按 session id 精确删除该会话的存储目录、投影缓存与工作区索引引用（永久删除、不可恢复）；本进程仍活跃的会话会先停止其运行中的回合再删除，正在执行的会话与被其他进程占用的会话会被拒绝。',
     parameters: {
       action: {
         type: 'string',

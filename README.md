@@ -67,8 +67,8 @@ node /opt/dsh-plugins/dsh-session-clean/scripts/audit.mjs --fix    # 顺带清�
 
 ## 安全边界
 
-活跃会话（页面开着或在跑）、正在执行本次调用的会话、被其他进程写入的会话一律拒绝；
-路径形状不符合 `<home>/sessions/<project>/<id>/` 一律放弃。详见 [docs/DETAIL.md](docs/DETAIL.md)。
+本进程仍活跃的会话会先停掉运行中的回合、冲刷日志，再删文件（它在本进程的会话对象要到 Host 重启才释放，但不挡住删除）；
+正在执行本次调用的会话、被其他进程写入的会话一律拒绝；路径形状不符合 `<home>/sessions/<project>/<id>/` 一律放弃。详见 [docs/DETAIL.md](docs/DETAIL.md)。
 
 ## 结构
 
